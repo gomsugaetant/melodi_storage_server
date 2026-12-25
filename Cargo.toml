@@ -1,0 +1,51 @@
+[package]
+name = "melodi_storage_server"
+version = "0.2.0"
+edition = "2024"
+description = "MinIO-inspired distributed S3-compatible object storage server with central control plane, storage agents, sharding, async bucket replication, quotas, and OTA updates"
+
+[[bin]]
+name = "melodi_storage_server"
+path = "src/main.rs"
+
+[[bin]]
+name = "melodi_agent"
+path = "src/bin/melodi_agent.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+axum = { version = "0.8", features = ["multipart"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = { version = "0.37", features = ["serialize"] }
+toml = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+subtle = "2"
+jsonwebtoken = "9"
+rand = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+dashmap = "6"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+mime_guess = "2"
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2", "charset", "rustls-tls"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,32 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local storage & cluster data directories
+/data/
+/data-*/
+*.db
+*.sqlite
+*.sqlite3
+
+# Local configuration & secrets (keep melodi.example.toml tracked)
+melodi.toml
+*.local.toml
+.env
+.env.*
+!.env.example
+
+# Logs & temporary files
+*.log
+/logs/
+/tmp/
+
+# Editors & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

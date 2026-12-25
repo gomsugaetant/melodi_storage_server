@@ -1,0 +1,18 @@
+# Melodi Storage Server - Example Configuration
+# Environment variables (MELODI_*) override values in this file,
+# and CLI flags override both.
+
+data_dir = "./data"
+address = "0.0.0.0:9000"
+console_address = "0.0.0.0:9001"
+region = "us-east-1"
+
+# Root administrator credentials (equivalent to MINIO_ROOT_USER / MINIO_ROOT_PASSWORD)
+root_user = "melodiadmin"
+root_password = "melodiadmin"
+
+# Optional base domain for Virtual-Host-style S3 requests (e.g. bucket.s3.melodi.local)
+# domain = "s3.melodi.local"
+
+# Optional JWT secret for the Admin Console (auto-generated if omitted)
+# jwt_secret = "change-me-in-production"

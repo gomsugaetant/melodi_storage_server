@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Melodi Storage Console</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <!-- Toast container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Login View -->
+  <main id="login-view" class="login-wrapper">
+    <div class="login-card">
+      <div class="brand-header">
+        <div class="brand-logo">M</div>
+        <div>
+          <h1>Melodi Storage</h1>
+          <p class="muted">S3-Compatible Object Storage Console</p>
+        </div>
+      </div>
+      <form id="login-form" class="form-stack">
+        <label class="field">
+          <span>Access Key / Username</span>
+          <input type="text" id="login-user" autocomplete="username" placeholder="melodiadmin" required />
+        </label>
+        <label class="field">
+          <span>Secret Key / Password</span>
+          <input type="password" id="login-pass" autocomplete="current-password" placeholder="••••••••" required />
+        </label>
+        <button type="submit" class="btn btn-primary btn-full">Se connecter</button>
+      </form>
+    </div>
+  </main>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-logo sm">M</div>
+        <div>
+          <div class="brand-name">Melodi</div>
+          <div class="brand-sub" id="server-region">us-east-1</div>
+        </div>
+      </div>
+
+      <nav class="nav-menu">
+        <button class="nav-item active" data-view="dashboard">Dashboard</button>
+        <button class="nav-item" data-view="buckets">Buckets &amp; Browser</button>
+        <button class="nav-item admin-only" data-view="cluster">Serveurs &amp; Cluster</button>
+        <button class="nav-item admin-only" data-view="users">IAM Users</button>
+        <button class="nav-item admin-only" data-view="policies">IAM Policies</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-badge">
+          <span class="dot"></span>
+          <span id="current-user-name">melodiadmin</span>
+        </div>
+        <button id="logout-btn" class="btn btn-ghost btn-sm">Déconnexion</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <!-- Dashboard View -->
+      <section id="view-dashboard" class="view">
+        <div class="page-header">
+          <div>
+            <h2>Dashboard</h2>
+            <p class="muted">Vue d'ensemble du serveur Melodi S3</p>
+          </div>
+          <button id="refresh-dashboard" class="btn btn-secondary">Actualiser</button>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-card">
+            <span class="stat-label">Serveurs en ligne</span>
+            <strong class="stat-value" id="stat-nodes">0 / 0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Disque libre cluster</span>
+            <strong class="stat-value" id="stat-disk-free">0 B</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Buckets</span>
+            <strong class="stat-value" id="stat-buckets">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Objets actifs</span>
+            <strong class="stat-value" id="stat-objects">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Espace Melodi utilisé</span>
+            <strong class="stat-value" id="stat-size">0 B</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Réplications (OK / Attente)</span>
+            <strong class="stat-value" id="stat-repl">0 / 0</strong>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Informations serveur central</h3>
+          <div class="info-grid">
+            <div><span class="muted">Endpoint S3</span><code id="info-s3">-</code></div>
+            <div><span class="muted">Control Plane (Agents)</span><code id="info-control">-</code></div>
+            <div><span class="muted">Région</span><code id="info-region">-</code></div>
+            <div><span class="muted">Utilisateurs IAM</span><code id="info-users">0</code></div>
+            <div><span class="muted">Policies IAM</span><code id="info-policies">0</code></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Buckets & Browser View -->
+      <section id="view-buckets" class="view hidden">
+        <div id="buckets-list-panel">
+          <div class="page-header">
+            <div>
+              <h2>Buckets</h2>
+              <p class="muted">Gérez vos buckets S3, leur versioning et leurs policies</p>
+            </div>
+            <button id="open-create-bucket" class="btn btn-primary">+ Nouveau Bucket</button>
+          </div>
+
+          <div class="panel table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Nom</th>
+                  <th>Objets</th>
+                  <th>Taille / Quota</th>
+                  <th>Versioning</th>
+                  <th>Réplicats</th>
+                  <th>Créé le</th>
+                  <th class="right">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="buckets-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Object Browser (inside a selected bucket) -->
+        <div id="bucket-browser-panel" class="hidden">
+          <div class="page-header">
+            <div class="browser-title">
+              <button id="back-to-buckets" class="btn btn-ghost btn-sm">&larr; Buckets</button>
+              <h2 id="active-bucket-name">bucket</h2>
+              <span class="badge" id="active-bucket-versioning">Unversioned</span>
+            </div>
+            <div class="btn-group">
+              <button id="open-bucket-settings" class="btn btn-secondary">Paramètres</button>
+              <label class="btn btn-primary upload-label">
+                + Uploader
+                <input type="file" id="file-upload-input" multiple hidden />
+              </label>
+            </div>
+          </div>
+
+          <div class="browser-layout">
+            <aside class="folder-sidebar panel">
+              <div class="folder-sidebar-header">
+                <strong>Dossiers</strong>
+                <button id="new-folder-btn" class="btn btn-ghost btn-sm" title="Créer / ouvrir un dossier">+ Dossier</button>
+              </div>
+              <div id="folder-tree" class="folder-tree"></div>
+            </aside>
+
+            <div class="browser-main">
+              <div id="dropzone" class="dropzone">
+                Glissez-déposez vos fichiers ici (ou cliquez sur <strong>+ Uploader</strong>) pour les ajouter à la file d'envoi vers <code id="dropzone-path">/</code>
+              </div>
+
+              <div id="upload-queue-panel" class="panel upload-queue hidden">
+                <div class="queue-header">
+                  <div>
+                    <h3>File d'upload (<span id="queue-count">0</span>)</h3>
+                    <p class="muted" id="queue-summary">Prêt à envoyer</p>
+                  </div>
+                  <div class="btn-group">
+                    <button id="clear-queue-btn" class="btn btn-ghost btn-sm">Vider</button>
+                    <button id="start-upload-btn" class="btn btn-primary btn-sm">Démarrer l'upload</button>
+                  </div>
+                </div>
+                <div id="upload-queue-list" class="queue-list"></div>
+              </div>
+
+              <div class="breadcrumbs" id="breadcrumbs"></div>
+
+              <div class="panel table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Nom</th>
+                      <th>Taille</th>
+                      <th>Type</th>
+                      <th>Dernière modif.</th>
+                      <th class="right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="objects-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Cluster / Agents / Replication / OTA View -->
+      <section id="view-cluster" class="view hidden">
+        <div class="page-header">
+          <div>
+            <h2>Serveurs &amp; Agents de Stockage</h2>
+            <p class="muted">Supervision disque, limites de stockage par serveur, réplication asynchrone et mises à jour OTA</p>
+          </div>
+          <div class="btn-group">
+            <button id="refresh-cluster" class="btn btn-secondary">Actualiser</button>
+            <button id="open-create-infra-key" class="btn btn-primary">+ Clé API Infrastructure</button>
+            <button id="open-ota-upload" class="btn btn-secondary">+ Mise à jour Agent</button>
+          </div>
+        </div>
+
+        <div class="panel table-wrap" style="margin-bottom: 1.5rem;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Node ID</th>
+                <th>Statut</th>
+                <th>Version</th>
+                <th>Disque OS (Libre / Total)</th>
+                <th>Usage Melodi / Quota</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="cluster-nodes-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="panel" style="margin-bottom: 1.5rem;">
+          <div class="queue-header">
+            <div>
+              <h3>Clés API d'infrastructure (Auto-enregistrement des nœuds)</h3>
+              <p class="muted">Les nouveaux agents s'identifient et s'enregistrent automatiquement avec une clé API privée dédiée.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Nom</th>
+                  <th>Préfixe</th>
+                  <th>Validation</th>
+                  <th>Utilisations</th>
+                  <th>Statut</th>
+                  <th class="right">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="infra-keys-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="cluster-two-col">
+          <div class="panel">
+            <h3>Releases Agent (OTA Ed25519)</h3>
+            <p class="muted" style="margin-bottom: 0.75rem;">Clé publique : <code id="ota-pubkey">-</code></p>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Version</th>
+                    <th>Taille</th>
+                    <th class="right">Déploiement</th>
+                  </tr>
+                </thead>
+                <tbody id="ota-releases-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h3>Réplication Asynchrone</h3>
+            <p class="muted" id="repl-summary-text" style="margin-bottom: 0.75rem;">-</p>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Flux</th>
+                    <th>Objet</th>
+                    <th>Statut</th>
+                  </tr>
+                </thead>
+                <tbody id="repl-jobs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- IAM Users View -->
+      <section id="view-users" class="view hidden">
+        <div class="page-header">
+          <div>
+            <h2>Utilisateurs IAM</h2>
+            <p class="muted">Clés d'accès S3 et attachement des policies</p>
+          </div>
+          <button id="open-create-user" class="btn btn-primary">+ Nouvel Utilisateur</button>
+        </div>
+        <div class="panel table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Access Key</th>
+                <th>Statut</th>
+                <th>Policies</th>
+                <th>Créé le</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="users-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- IAM Policies View -->
+      <section id="view-policies" class="view hidden">
+        <div class="page-header">
+          <div>
+            <h2>Policies IAM</h2>
+            <p class="muted">Règles JSON compatibles AWS S3 (Allow / Deny)</p>
+          </div>
+          <button id="open-create-policy" class="btn btn-primary">+ Nouvelle Policy</button>
+        </div>
+        <div class="panel table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Nom</th>
+                <th>Type</th>
+                <th>Statements</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="policies-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Dialogs -->
+  <dialog id="modal-create-bucket" class="modal modal-lg">
+    <form id="form-create-bucket" class="form-stack">
+      <h3>Créer un bucket</h3>
+      <label class="field">
+        <span>Nom du bucket (minuscules, chiffres, tirets)</span>
+        <input type="text" id="new-bucket-name" pattern="[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]" placeholder="mon-bucket-s3" required />
+      </label>
+      <div class="field">
+        <span>Serveur(s) attribué(s) <strong style="color:var(--primary)">*</strong> (au moins 1 requis)</span>
+        <div id="new-bucket-nodes-list" class="checkbox-list"></div>
+        <span class="muted" id="new-bucket-max-hint">Capacité max disponible : -</span>
+      </div>
+      <label class="field">
+        <span>Taille maximale du bucket (Mo — laisser vide pour la limite des serveurs)</span>
+        <input type="number" id="new-bucket-quota-mb" min="1" placeholder="Illimité (dans la limite des serveurs)" />
+      </label>
+      <label class="checkbox-field">
+        <input type="checkbox" id="new-bucket-versioning" />
+        <span>Activer le Versioning dès la création</span>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close>Annuler</button>
+        <button type="submit" class="btn btn-primary">Créer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-bucket-settings" class="modal modal-lg">
+    <div class="form-stack">
+      <h3>Paramètres du bucket : <span id="settings-bucket-title"></span></h3>
+      <div class="field">
+        <span>Statut du Versioning</span>
+        <div class="inline-row">
+          <select id="settings-versioning-select">
+            <option value="Unversioned">Unversioned</option>
+            <option value="Enabled">Enabled</option>
+            <option value="Suspended">Suspended</option>
+          </select>
+          <button id="save-versioning-btn" class="btn btn-secondary">Enregistrer</button>
+        </div>
+      </div>
+      <div class="field">
+        <span>Limite de stockage du bucket (Mo — laisser vide pour illimité)</span>
+        <input type="number" id="settings-bucket-quota-mb" min="1" placeholder="Illimité" />
+      </div>
+      <div class="field">
+        <span>Serveurs attribués <strong style="color:var(--primary)">*</strong> (au moins 1 requis — ajoutez-en d'autres à tout moment)</span>
+        <div id="settings-target-nodes" class="checkbox-list"></div>
+        <span class="muted" id="settings-bucket-max-hint">Capacité max cumulée : -</span>
+      </div>
+      <div class="field">
+        <span>Buckets réplicats associés (réplication asynchrone)</span>
+        <div id="settings-replica-buckets" class="checkbox-list"></div>
+      </div>
+      <div class="modal-actions" style="justify-content: flex-start;">
+        <button id="save-distribution-btn" class="btn btn-primary">Enregistrer Quota &amp; Réplication</button>
+      </div>
+      <hr style="border-color: var(--border);" />
+      <div class="field">
+        <span>Bucket Policy (JSON S3 — laisser vide pour supprimer)</span>
+        <textarea id="settings-policy-json" rows="7" placeholder='{"Version":"2012-10-17","Statement":[...]}'></textarea>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close>Fermer</button>
+        <button id="save-bucket-policy-btn" class="btn btn-secondary">Enregistrer la Policy</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-preview" class="modal modal-xl">
+    <div class="form-stack">
+      <div class="preview-header">
+        <div>
+          <h3 id="preview-title">Aperçu</h3>
+          <p class="muted" id="preview-meta"></p>
+        </div>
+        <div class="btn-group">
+          <a id="preview-download-link" class="btn btn-secondary btn-sm" target="_blank" rel="noopener">Télécharger</a>
+          <button type="button" class="btn btn-ghost btn-sm" id="close-preview-btn">Fermer</button>
+        </div>
+      </div>
+      <div id="preview-body" class="preview-body"></div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-versions" class="modal modal-lg">
+    <div class="form-stack">
+      <h3>Versions : <code id="versions-key-title"></code></h3>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Version ID</th>
+              <th>Type</th>
+              <th>Taille</th>
+              <th>Date</th>
+              <th class="right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="versions-tbody"></tbody>
+        </table>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" data-close>Fermer</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-presign" class="modal">
+    <div class="form-stack">
+      <h3>URL Pré-signée (SigV4)</h3>
+      <p class="muted">Valable 1 heure pour téléchargement direct depuis l'API S3 :</p>
+      <textarea id="presign-url-output" rows="4" readonly></textarea>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close>Fermer</button>
+        <button id="copy-presign-btn" class="btn btn-primary">Copier le lien</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-create-user" class="modal">
+    <form id="form-create-user" class="form-stack">
+      <h3>Créer un utilisateur IAM</h3>
+      <label class="field">
+        <span>Access Key (laisser vide pour auto-générer)</span>
+        <input type="text" id="new-user-ak" placeholder="Auto-généré" />
+      </label>
+      <label class="field">
+        <span>Secret Key (laisser vide pour auto-générer)</span>
+        <input type="text" id="new-user-sk" placeholder="Auto-généré" />
+      </label>
+      <div class="field">
+        <span>Policies attachées</span>
+        <div id="new-user-policies-list" class="checkbox-list"></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close>Annuler</button>
+        <button type="submit" class="btn btn-primary">Créer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-user-created" class="modal">
+    <div class="form-stack">
+      <h3>Identifiants créés</h3>
+      <p class="muted">Copiez la Secret Key maintenant, elle ne sera plus affichée ensuite.</p>
+      <div class="field"><span>Access Key</span><code id="created-ak"></code></div>
+      <div class="field"><span>Secret Key</span><code id="created-sk"></code></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" data-close>Compris</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-create-infra-key" class="modal">
+    <form id="form-create-infra-key" class="form-stack">
+      <h3>Nouvelle Clé API d'infrastructure</h3>
+      <p class="muted">Permet aux nouveaux serveurs (<code>melodi_agent</code>) de s'identifier et s'enregistrer automatiquement au serveur central.</p>
+      <label class="field">
+        <span>Nom / Environnement</span>
+        <input type="text" id="infra-key-name" placeholder="Ex: prod-eu-west" required />
+      </label>
+      <label class="field">
+        <span>Nombre max d'enregistrements (vide = illimité)</span>
+        <input type="number" id="infra-key-max-uses" min="1" placeholder="Illimité (ou 1 pour usage unique)" />
+      </label>
+      <label class="field">
+        <span>Expiration en heures (vide = jamais)</span>
+        <input type="number" id="infra-key-expires" min="1" placeholder="Ex: 24, 168..." />
+      </label>
+      <label class="checkbox-field">
+        <input type="checkbox" id="infra-key-auto-approve" checked />
+        <span>Approuver automatiquement les nœuds (sinon statut Pending)</span>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close>Annuler</button>
+        <button type="submit" class="btn btn-primary">Générer la clé</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-infra-key-created" class="modal modal-lg">
+    <div class="form-stack">
+      <h3>Clé API d'infrastructure créée</h3>
+      <p class="muted">Copiez cette clé maintenant : seule son empreinte SHA-256 est conservée sur le serveur central.</p>
+      <div class="field">
+        <span>Clé API privée</span>
+        <code id="created-infra-key-val"></code>
+      </div>
+      <div class="field">
+        <span>Commande d'auto-enregistrement sur n'importe quel serveur</span>
+        <textarea id="created-infra-key-cmd" rows="3" readonly></textarea>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close>Fermer</button>
+        <button type="button" id="copy-infra-key-cmd" class="btn btn-primary">Copier la commande</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-node-quota" class="modal">
+    <form id="form-node-quota" class="form-stack">
+      <h3>Quota serveur : <code id="quota-node-id"></code></h3>
+      <p class="muted" id="node-quota-max-hint">Limite physique réelle : -</p>
+      <label class="field">
+        <span>Limite de stockage Melodi (Mo — laisser vide pour toute la capacité réelle)</span>
+        <input type="number" id="node-quota-mb-input" min="1" placeholder="Ex: 51200 pour 50 Go" />
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close>Annuler</button>
+        <button type="submit" class="btn btn-primary">Enregistrer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-ota-upload" class="modal">
+    <form id="form-ota-upload" class="form-stack">
+      <h3>Publier une mise à jour Agent (OTA)</h3>
+      <p class="muted">Le binaire <code>melodi_agent</code> sera signé automatiquement (Ed25519 + SHA-256) par le serveur central.</p>
+      <label class="field">
+        <span>Numéro de version</span>
+        <input type="text" id="ota-version-input" placeholder="0.2.1" required />
+      </label>
+      <label class="field">
+        <span>Binaire melodi_agent</span>
+        <input type="file" id="ota-binary-input" required />
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close>Annuler</button>
+        <button type="submit" class="btn btn-primary">Uploader &amp; Signer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modal-create-policy" class="modal modal-lg">
+    <form id="form-create-policy" class="form-stack">
+      <h3>Éditer / Créer une Policy IAM</h3>
+      <label class="field">
+        <span>Nom de la policy</span>
+        <input type="text" id="new-policy-name" placeholder="my-bucket-readonly" required />
+      </label>
+      <label class="field">
+        <span>Document JSON</span>
+        <textarea id="new-policy-doc" rows="12" required></textarea>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close>Annuler</button>
+        <button type="submit" class="btn btn-primary">Enregistrer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
