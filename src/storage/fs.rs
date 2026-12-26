@@ -130,6 +130,7 @@ impl FsStorage {
             quota_bytes: None,
             target_nodes: Vec::new(),
             replica_buckets: Vec::new(),
+            replicated_from: None,
         };
         fs::create_dir_all(self.bucket_data_dir(bucket)).await?;
         self.atomic_write_json(&cfg_path, &cfg).await?;
@@ -241,6 +242,42 @@ impl FsStorage {
         self.atomic_write_json(&self.bucket_config_path(bucket), &cfg)
             .await?;
         Ok(cfg)
+    }
+
+    pub async fn set_bucket_replicated_from(
+        &self,
+        bucket: &str,
+        source_bucket: Option<String>,
+    ) -> Result<BucketConfig> {
+        validate_bucket_name(bucket)?;
+        let _guard = self.locks.bucket_write_lock(bucket).await;
+        let mut cfg = self.head_bucket(bucket).await?;
+        cfg.replicated_from = source_bucket;
+        self.atomic_write_json(&self.bucket_config_path(bucket), &cfg)
+            .await?;
+        Ok(cfg)
+    }
+
+    /// Reconciles `replicated_from` locks across all buckets based on configured `replica_buckets`.
+    pub async fn reconcile_replica_locks(&self) -> Result<()> {
+        let all = self.list_buckets().await?;
+        let mut desired_sources: BTreeMap<String, String> = BTreeMap::new();
+        for b in &all {
+            for rule in &b.replica_buckets {
+                if rule.target_bucket != b.name {
+                    desired_sources
+                        .entry(rule.target_bucket.clone())
+                        .or_insert_with(|| b.name.clone());
+                }
+            }
+        }
+        for b in &all {
+            let expected = desired_sources.get(&b.name).cloned();
+            if b.replicated_from != expected {
+                let _ = self.set_bucket_replicated_from(&b.name, expected).await;
+            }
+        }
+        Ok(())
     }
 
     // =========================================================================
@@ -799,6 +836,7 @@ impl FsStorage {
                 quota_bytes: cfg.quota_bytes,
                 target_nodes: cfg.target_nodes,
                 replica_buckets: cfg.replica_buckets,
+                replicated_from: cfg.replicated_from,
             });
         }
 

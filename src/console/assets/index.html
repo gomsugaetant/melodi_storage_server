@@ -48,6 +48,7 @@
       <nav class="nav-menu">
         <button class="nav-item active" data-view="dashboard">Dashboard</button>
         <button class="nav-item" data-view="buckets">Buckets &amp; Browser</button>
+        <button class="nav-item admin-only" data-view="replication">Réplication</button>
         <button class="nav-item admin-only" data-view="cluster">Serveurs &amp; Cluster</button>
         <button class="nav-item admin-only" data-view="users">IAM Users</button>
         <button class="nav-item admin-only" data-view="policies">IAM Policies</button>
@@ -148,14 +149,20 @@
               <button id="back-to-buckets" class="btn btn-ghost btn-sm">&larr; Buckets</button>
               <h2 id="active-bucket-name">bucket</h2>
               <span class="badge" id="active-bucket-versioning">Unversioned</span>
+              <span class="badge warn hidden" id="active-bucket-replica-badge">Réplica verrouillé</span>
             </div>
             <div class="btn-group">
+              <button id="sync-active-bucket-btn" class="btn btn-secondary hidden">↻ Synchroniser les réplicats</button>
               <button id="open-bucket-settings" class="btn btn-secondary">Paramètres</button>
-              <label class="btn btn-primary upload-label">
+              <label id="upload-btn-label" class="btn btn-primary upload-label">
                 + Uploader
                 <input type="file" id="file-upload-input" multiple hidden />
               </label>
             </div>
+          </div>
+
+          <div id="replica-lock-banner" class="replica-lock-banner hidden">
+            🔒 <strong>Bucket verrouillé en mode Réplica</strong> — Ce bucket est exclusivement dédié à la réplication depuis <code id="replica-lock-source">-</code>. Toute écriture, modification ou suppression directe est bloquée.
           </div>
 
           <div class="browser-layout">
@@ -280,8 +287,16 @@
           </div>
 
           <div class="panel">
-            <h3>Réplication Asynchrone</h3>
-            <p class="muted" id="repl-summary-text" style="margin-bottom: 0.75rem;">-</p>
+            <div class="queue-header">
+              <div>
+                <h3>Réplication Asynchrone</h3>
+                <p class="muted" id="repl-summary-text" style="margin-bottom: 0.75rem;">-</p>
+              </div>
+              <div class="btn-group">
+                <button id="cluster-sync-all-btn" class="btn btn-secondary btn-sm">↻ Synchroniser</button>
+                <button id="cluster-open-repl-view" class="btn btn-ghost btn-sm">Voir tout &rarr;</button>
+              </div>
+            </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -294,6 +309,91 @@
                 <tbody id="repl-jobs-tbody"></tbody>
               </table>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Replication Monitoring & Manual Sync View -->
+      <section id="view-replication" class="view hidden">
+        <div class="page-header">
+          <div>
+            <h2>Réplication &amp; Synchronisation</h2>
+            <p class="muted">Visualisez l'état de synchronisation des buckets réplicats et déclenchez une synchronisation manuelle à tout moment</p>
+          </div>
+          <div class="btn-group">
+            <span id="repl-live-indicator" class="badge warn hidden">● Sync en cours...</span>
+            <button id="refresh-replication" class="btn btn-secondary">Actualiser</button>
+            <button id="retry-replication-btn" class="btn btn-secondary">↻ Relancer les échecs</button>
+            <button id="sync-all-replication-btn" class="btn btn-primary">↻ Synchroniser tout maintenant</button>
+          </div>
+        </div>
+
+        <div class="stats-grid" style="margin-bottom: 1.5rem;">
+          <div class="stat-card">
+            <span class="stat-label">En attente</span>
+            <strong class="stat-value" id="repl-stat-pending">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">En cours</span>
+            <strong class="stat-value" id="repl-stat-progress">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Terminées</span>
+            <strong class="stat-value" id="repl-stat-completed">0</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Échouées</span>
+            <strong class="stat-value" id="repl-stat-failed">0</strong>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom: 1.5rem;">
+          <div class="queue-header">
+            <div>
+              <h3>Liens de réplication actifs (Source &rarr; Réplica verrouillé)</h3>
+              <p class="muted">Chaque bucket réplica est fermé en écriture directe et exclusivement alimenté par son bucket source.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Flux (Source &rarr; Réplica)</th>
+                  <th>Progression</th>
+                  <th>Écart</th>
+                  <th>Suppressions</th>
+                  <th>Statut</th>
+                  <th>Dernière sync</th>
+                  <th class="right">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="repl-links-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="queue-header">
+            <div>
+              <h3>Journal des synchronisations récentes</h3>
+              <p class="muted">Historique des 50 dernières opérations de réplication (Put / Delete) et erreurs éventuelles.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Flux</th>
+                  <th>Opération</th>
+                  <th>Objet</th>
+                  <th>Essais</th>
+                  <th>Statut</th>
+                  <th>Détail / Erreur</th>
+                </tr>
+              </thead>
+              <tbody id="repl-full-jobs-tbody"></tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -400,12 +500,16 @@
         <div id="settings-target-nodes" class="checkbox-list"></div>
         <span class="muted" id="settings-bucket-max-hint">Capacité max cumulée : -</span>
       </div>
-      <div class="field">
-        <span>Buckets réplicats associés (réplication asynchrone)</span>
+      <div id="settings-replica-lock-notice" class="replica-lock-banner hidden">
+        🔒 Ce bucket est verrouillé comme réplica de <code id="settings-replica-lock-source">-</code>. Pour le libérer, retirez-le des réplicats dans les paramètres du bucket source.
+      </div>
+      <div id="settings-replica-section" class="field">
+        <span>Buckets réplicats associés (les buckets sélectionnés seront verrouillés exclusivement pour la réplication)</span>
         <div id="settings-replica-buckets" class="checkbox-list"></div>
       </div>
       <div class="modal-actions" style="justify-content: flex-start;">
         <button id="save-distribution-btn" class="btn btn-primary">Enregistrer Quota &amp; Réplication</button>
+        <button id="save-and-sync-distribution-btn" class="btn btn-secondary">↻ Enregistrer &amp; Synchroniser</button>
       </div>
       <hr style="border-color: var(--border);" />
       <div class="field">

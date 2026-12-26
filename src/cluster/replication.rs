@@ -1,6 +1,7 @@
 use crate::cluster::types::{
     CLUSTER_TOKEN_HEADER, NODE_TOKEN_HEADER, PlacementEntry, ReplicateFromRequest, ReplicationJob,
-    ReplicationJobStatus, ReplicationOp, ReplicationStats,
+    ReplicationJobStatus, ReplicationLinkStatus, ReplicationOp, ReplicationStats,
+    ReplicationSyncResult,
 };
 use crate::cluster::{EnrollmentManager, NodeRegistry, PlacementIndex};
 use crate::error::{MelodiError, Result};
@@ -35,11 +36,22 @@ impl ReplicationManager {
         {
             jobs = loaded;
         }
+        // Recover any jobs left InProgress across restarts
+        for j in &mut jobs {
+            if j.status == ReplicationJobStatus::InProgress {
+                j.status = ReplicationJobStatus::Pending;
+                j.next_retry_at = Utc::now();
+            }
+        }
+        let completed_initial = jobs
+            .iter()
+            .filter(|j| j.status == ReplicationJobStatus::Completed)
+            .count() as u64;
 
         Ok(Self {
             queue_path,
             jobs: RwLock::new(jobs),
-            completed_count: AtomicU64::new(0),
+            completed_count: AtomicU64::new(completed_initial),
         })
     }
 
@@ -107,7 +119,264 @@ impl ReplicationManager {
             completed: self.completed_count.load(Ordering::Relaxed),
             failed,
             recent_jobs,
+            links: Vec::new(),
         }
+    }
+
+    pub async fn detailed_stats(
+        &self,
+        meta_storage: &FsStorage,
+        placement: &PlacementIndex,
+    ) -> ReplicationStats {
+        let mut base = self.stats().await;
+        let jobs = self.jobs.read().await;
+        let all_buckets = meta_storage.list_buckets().await.unwrap_or_default();
+        let mut links = Vec::new();
+
+        for b in all_buckets {
+            for rule in b.replica_buckets {
+                let src_entries = placement.bucket_entries(&b.name).await;
+                let dst_entries = placement.bucket_entries(&rule.target_bucket).await;
+
+                let mut in_sync = 0usize;
+                let mut missing = 0usize;
+                for (k, src) in &src_entries {
+                    if dst_entries
+                        .get(k)
+                        .is_some_and(|dst| is_object_in_sync(src, dst))
+                    {
+                        in_sync += 1;
+                    } else {
+                        missing += 1;
+                    }
+                }
+                let extra = dst_entries
+                    .keys()
+                    .filter(|k| !src_entries.contains_key(*k))
+                    .count();
+
+                let mut pending_jobs = 0usize;
+                let mut in_progress_jobs = 0usize;
+                let mut failed_jobs = 0usize;
+                let mut completed_jobs = 0usize;
+                let mut last_sync_at = None;
+
+                for j in jobs.iter() {
+                    if j.source_bucket == b.name && j.target_bucket == rule.target_bucket {
+                        match j.status {
+                            ReplicationJobStatus::Pending => pending_jobs += 1,
+                            ReplicationJobStatus::InProgress => in_progress_jobs += 1,
+                            ReplicationJobStatus::Failed => failed_jobs += 1,
+                            ReplicationJobStatus::Completed => {
+                                completed_jobs += 1;
+                                if last_sync_at.is_none_or(|prev| j.created_at > prev) {
+                                    last_sync_at = Some(j.created_at);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let status = if !rule.enabled {
+                    "Disabled"
+                } else if pending_jobs > 0 || in_progress_jobs > 0 {
+                    "Syncing"
+                } else if failed_jobs > 0 {
+                    "Error"
+                } else if missing > 0 || (rule.replicate_deletes && extra > 0) {
+                    "OutOfSync"
+                } else {
+                    "Synced"
+                }
+                .to_string();
+
+                links.push(ReplicationLinkStatus {
+                    source_bucket: b.name.clone(),
+                    target_bucket: rule.target_bucket,
+                    enabled: rule.enabled,
+                    replicate_deletes: rule.replicate_deletes,
+                    source_objects: src_entries.len(),
+                    target_objects: dst_entries.len(),
+                    in_sync_objects: in_sync,
+                    missing_objects: missing,
+                    extra_objects: extra,
+                    pending_jobs,
+                    in_progress_jobs,
+                    failed_jobs,
+                    completed_jobs,
+                    last_sync_at,
+                    status,
+                });
+            }
+        }
+
+        base.links = links;
+        base
+    }
+
+    async fn enqueue_if_not_pending(
+        &self,
+        source_bucket: &str,
+        target_bucket: &str,
+        key: &str,
+        op: ReplicationOp,
+        version_id: Option<String>,
+    ) -> Result<bool> {
+        if source_bucket == target_bucket {
+            return Ok(false);
+        }
+        let mut jobs = self.jobs.write().await;
+        let already_queued = jobs.iter().any(|j| {
+            j.source_bucket == source_bucket
+                && j.target_bucket == target_bucket
+                && j.key == key
+                && j.op == op
+                && matches!(
+                    j.status,
+                    ReplicationJobStatus::Pending | ReplicationJobStatus::InProgress
+                )
+        });
+        if already_queued {
+            return Ok(false);
+        }
+        let job = ReplicationJob {
+            id: Uuid::new_v4().to_string(),
+            source_bucket: source_bucket.to_string(),
+            target_bucket: target_bucket.to_string(),
+            key: key.to_string(),
+            op,
+            version_id,
+            status: ReplicationJobStatus::Pending,
+            attempts: 0,
+            next_retry_at: Utc::now(),
+            last_error: None,
+            created_at: Utc::now(),
+        };
+        jobs.push(job);
+        if jobs.len() > 2000 {
+            let excess = jobs.len() - 2000;
+            jobs.drain(0..excess);
+        }
+        self.persist(&jobs).await?;
+        Ok(true)
+    }
+
+    /// Manually scans `source_bucket` and enqueues missing/outdated objects (and deletions if configured)
+    /// to its configured replica buckets.
+    pub async fn sync_bucket(
+        &self,
+        meta_storage: &FsStorage,
+        placement: &PlacementIndex,
+        source_bucket: &str,
+        target_filter: Option<&str>,
+    ) -> Result<ReplicationSyncResult> {
+        let source_cfg = meta_storage.head_bucket(source_bucket).await?;
+        let src_entries = placement.bucket_entries(source_bucket).await;
+        let mut result = ReplicationSyncResult::default();
+
+        for rule in &source_cfg.replica_buckets {
+            if !rule.enabled {
+                continue;
+            }
+            if let Some(tf) = target_filter
+                && rule.target_bucket != tf
+            {
+                continue;
+            }
+            result.rules_checked += 1;
+            let dst_entries = placement.bucket_entries(&rule.target_bucket).await;
+
+            for (key, src) in &src_entries {
+                if dst_entries
+                    .get(key)
+                    .is_some_and(|dst| is_object_in_sync(src, dst))
+                {
+                    result.already_synced += 1;
+                    continue;
+                }
+                if self
+                    .enqueue_if_not_pending(
+                        source_bucket,
+                        &rule.target_bucket,
+                        key,
+                        ReplicationOp::Put,
+                        Some(src.version_id.clone()),
+                    )
+                    .await?
+                {
+                    result.enqueued_puts += 1;
+                } else {
+                    result.skipped_pending += 1;
+                }
+            }
+
+            if rule.replicate_deletes {
+                for key in dst_entries.keys() {
+                    if !src_entries.contains_key(key) {
+                        if self
+                            .enqueue_if_not_pending(
+                                source_bucket,
+                                &rule.target_bucket,
+                                key,
+                                ReplicationOp::Delete,
+                                None,
+                            )
+                            .await?
+                        {
+                            result.enqueued_deletes += 1;
+                        } else {
+                            result.skipped_pending += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Triggers manual synchronization across all buckets that have replication rules configured.
+    pub async fn sync_all(
+        &self,
+        meta_storage: &FsStorage,
+        placement: &PlacementIndex,
+    ) -> Result<ReplicationSyncResult> {
+        let all_buckets = meta_storage.list_buckets().await?;
+        let mut total = ReplicationSyncResult::default();
+        for b in all_buckets {
+            if b.replica_buckets.is_empty() {
+                continue;
+            }
+            let r = self
+                .sync_bucket(meta_storage, placement, &b.name, None)
+                .await?;
+            total.enqueued_puts += r.enqueued_puts;
+            total.enqueued_deletes += r.enqueued_deletes;
+            total.already_synced += r.already_synced;
+            total.skipped_pending += r.skipped_pending;
+            total.rules_checked += r.rules_checked;
+        }
+        Ok(total)
+    }
+
+    /// Resets all Failed replication jobs back to Pending for immediate retry.
+    pub async fn retry_failed(&self) -> Result<usize> {
+        let mut jobs = self.jobs.write().await;
+        let now = Utc::now();
+        let mut count = 0usize;
+        for j in jobs.iter_mut() {
+            if j.status == ReplicationJobStatus::Failed {
+                j.status = ReplicationJobStatus::Pending;
+                j.attempts = 0;
+                j.next_retry_at = now;
+                j.last_error = None;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.persist(&jobs).await?;
+        }
+        Ok(count)
     }
 
     /// Spawns the background asynchronous replication worker.
@@ -181,6 +450,19 @@ impl ReplicationManager {
             }
         });
     }
+}
+
+fn is_object_in_sync(src: &PlacementEntry, dst: &PlacementEntry) -> bool {
+    if dst.size != src.size {
+        return false;
+    }
+    if dst.etag == src.etag {
+        return true;
+    }
+    // Multipart uploads have a composite ETag (contains '-'), while direct agent-to-agent
+    // streamed replicas compute a single-part MD5 ETag. Consider them in sync if size matches
+    // and replica is at least as recent as the source object.
+    src.etag.contains('-') && dst.last_modified >= src.last_modified
 }
 
 async fn execute_replication_job(

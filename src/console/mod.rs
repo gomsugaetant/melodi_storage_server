@@ -37,6 +37,10 @@ pub fn build_console_router(state: AppState) -> Router {
         .route("/api/v1/buckets/{bucket}/versioning", put(api::set_bucket_versioning))
         .route("/api/v1/buckets/{bucket}/policy", put(api::set_bucket_policy))
         .route("/api/v1/buckets/{bucket}/distribution", put(api::update_bucket_distribution))
+        .route(
+            "/api/v1/buckets/{bucket}/replication/sync",
+            post(api::trigger_bucket_replication_sync),
+        )
         // Cluster (Agents, Quotas, Infra API Keys, Replication, OTA)
         .route("/api/v1/cluster/nodes", get(api::list_cluster_nodes))
         .route("/api/v1/cluster/nodes/{node_id}", delete(api::delete_cluster_node))
@@ -53,6 +57,8 @@ pub fn build_console_router(state: AppState) -> Router {
         )
         .route("/api/v1/cluster/infra-keys/{id}", delete(api::delete_infra_key))
         .route("/api/v1/cluster/replication", get(api::replication_status))
+        .route("/api/v1/cluster/replication/sync", post(api::trigger_replication_sync))
+        .route("/api/v1/cluster/replication/retry", post(api::retry_replication_failed))
         .route("/api/v1/cluster/ota", get(api::list_ota_releases))
         .route("/api/v1/cluster/ota/upload", post(api::upload_ota_release))
         .route("/api/v1/cluster/ota/deploy", post(api::deploy_ota_release))

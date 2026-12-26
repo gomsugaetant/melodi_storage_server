@@ -462,6 +462,25 @@ code {
 .mini-bar-fill.warn { background: #facc15; }
 .mini-bar-fill.danger { background: var(--danger); }
 
+.replica-lock-banner {
+  background: rgba(250, 204, 21, 0.1);
+  border: 1px solid rgba(250, 204, 21, 0.35);
+  color: #fde68a;
+  padding: 0.75rem 1rem;
+  border-radius: 8px;
+  font-size: 0.88rem;
+  margin-bottom: 1rem;
+}
+.replica-lock-banner code {
+  background: rgba(0, 0, 0, 0.25);
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+}
+.checkbox-field.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 /* Bucket Folder Explorer Sidebar */
 .browser-layout {
   display: grid;

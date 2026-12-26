@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 pub async fn init_app_state(config: ServerConfig) -> Result<AppState> {
     let meta_storage = Arc::new(FsStorage::new(config.data_dir.clone()).await?);
+    let _ = meta_storage.reconcile_replica_locks().await;
     let iam = Arc::new(
         IamStore::new(
             &meta_storage.sys_dir(),

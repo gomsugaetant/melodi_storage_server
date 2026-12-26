@@ -148,7 +148,12 @@ impl DistributedStorage {
 
     pub async fn delete_bucket(&self, bucket: &str) -> Result<()> {
         validate_bucket_name(bucket)?;
-        self.meta.head_bucket(bucket).await?;
+        let cfg = self.meta.head_bucket(bucket).await?;
+        if let Some(ref src) = cfg.replicated_from {
+            return Err(MelodiError::ReplicaBucketLocked(format!(
+                "{bucket} (replica of '{src}' — detach it from '{src}' first)"
+            )));
+        }
         if !self.placement.is_bucket_empty(bucket).await {
             return Err(MelodiError::BucketNotEmpty(bucket.to_string()));
         }
@@ -162,8 +167,28 @@ impl DistributedStorage {
                 .await;
             let _ = req.send().await;
         }
+        for rule in &cfg.replica_buckets {
+            if let Ok(target_cfg) = self.meta.head_bucket(&rule.target_bucket).await
+                && target_cfg.replicated_from.as_deref() == Some(bucket)
+            {
+                let _ = self
+                    .meta
+                    .set_bucket_replicated_from(&rule.target_bucket, None)
+                    .await;
+            }
+        }
         self.placement.remove_bucket(bucket).await?;
         self.meta.delete_bucket(bucket).await
+    }
+
+    async fn ensure_not_replica_locked(&self, bucket: &str) -> Result<BucketConfig> {
+        let cfg = self.meta.head_bucket(bucket).await?;
+        if let Some(ref src) = cfg.replicated_from {
+            return Err(MelodiError::ReplicaBucketLocked(format!(
+                "{bucket} (replica of '{src}')"
+            )));
+        }
+        Ok(cfg)
     }
 
     pub async fn set_bucket_versioning(
@@ -216,9 +241,66 @@ impl DistributedStorage {
         self.validate_bucket_allocation(effective_nodes, effective_quota, require_nodes)
             .await?;
 
-        self.meta
-            .update_bucket_distribution(bucket, quota_bytes, target_nodes, replica_buckets)
-            .await
+        if let Some(ref rules) = replica_buckets {
+            if existing.replicated_from.is_some() && !rules.is_empty() {
+                return Err(MelodiError::InvalidArgument(format!(
+                    "Bucket '{bucket}' is locked as a replica and cannot define its own replication targets"
+                )));
+            }
+            for rule in rules {
+                if rule.target_bucket == bucket {
+                    return Err(MelodiError::InvalidArgument(
+                        "A bucket cannot replicate to itself".to_string(),
+                    ));
+                }
+                let target_cfg = self.meta.head_bucket(&rule.target_bucket).await?;
+                if !target_cfg.replica_buckets.is_empty() {
+                    return Err(MelodiError::InvalidArgument(format!(
+                        "Bucket '{}' already has its own replication rules and cannot be used as a replica target",
+                        rule.target_bucket
+                    )));
+                }
+                if let Some(ref other_src) = target_cfg.replicated_from
+                    && other_src != bucket
+                {
+                    return Err(MelodiError::InvalidArgument(format!(
+                        "Bucket '{}' is already locked as a replica of '{}'",
+                        rule.target_bucket, other_src
+                    )));
+                }
+            }
+        }
+
+        let old_targets: std::collections::HashSet<String> = existing
+            .replica_buckets
+            .iter()
+            .map(|r| r.target_bucket.clone())
+            .collect();
+
+        let updated = self
+            .meta
+            .update_bucket_distribution(bucket, quota_bytes, target_nodes, replica_buckets.clone())
+            .await?;
+
+        if let Some(rules) = replica_buckets {
+            let new_targets: std::collections::HashSet<String> =
+                rules.iter().map(|r| r.target_bucket.clone()).collect();
+            for target in &new_targets {
+                let _ = self
+                    .meta
+                    .set_bucket_replicated_from(target, Some(bucket.to_string()))
+                    .await;
+            }
+            for removed in old_targets.difference(&new_targets) {
+                if let Ok(t_cfg) = self.meta.head_bucket(removed).await
+                    && t_cfg.replicated_from.as_deref() == Some(bucket)
+                {
+                    let _ = self.meta.set_bucket_replicated_from(removed, None).await;
+                }
+            }
+        }
+
+        Ok(updated)
     }
 
     // =========================================================================
@@ -240,7 +322,7 @@ impl DistributedStorage {
     {
         validate_bucket_name(bucket)?;
         validate_object_key(key)?;
-        let bucket_cfg = self.meta.head_bucket(bucket).await?;
+        let bucket_cfg = self.ensure_not_replica_locked(bucket).await?;
         let online = self.registry.online_nodes().await;
         let check_size = expected_size.unwrap_or(0);
 
@@ -548,7 +630,7 @@ impl DistributedStorage {
         key: &str,
         version_id: Option<&str>,
     ) -> Result<DeleteResult> {
-        let bucket_cfg = self.meta.head_bucket(bucket).await?;
+        let bucket_cfg = self.ensure_not_replica_locked(bucket).await?;
         let Some(entry) = self.placement.get(bucket, key).await else {
             return Ok(DeleteResult {
                 version_id: version_id.map(|s| s.to_string()),
@@ -640,7 +722,7 @@ impl DistributedStorage {
             .await
             .ok_or_else(|| MelodiError::ServiceUnavailable("Source agent offline".into()))?;
 
-        let dst_cfg = self.meta.head_bucket(dst_bucket).await?;
+        let dst_cfg = self.ensure_not_replica_locked(dst_bucket).await?;
         let online = self.registry.online_nodes().await;
         let dst_node = self
             .placement
@@ -803,6 +885,7 @@ impl DistributedStorage {
                 quota_bytes: cfg.quota_bytes,
                 target_nodes: cfg.target_nodes,
                 replica_buckets: cfg.replica_buckets,
+                replicated_from: cfg.replicated_from,
             });
         }
 
@@ -826,7 +909,7 @@ impl DistributedStorage {
         content_type: String,
         user_metadata: BTreeMap<String, String>,
     ) -> Result<MultipartMeta> {
-        let bucket_cfg = self.meta.head_bucket(bucket).await?;
+        let bucket_cfg = self.ensure_not_replica_locked(bucket).await?;
         let online = self.registry.online_nodes().await;
         let target_node = self
             .placement

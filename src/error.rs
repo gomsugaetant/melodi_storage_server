@@ -35,6 +35,9 @@ pub enum MelodiError {
     #[error("Access Denied")]
     AccessDenied,
 
+    #[error("Bucket '{0}' is locked as a replication target and cannot be modified directly")]
+    ReplicaBucketLocked(String),
+
     #[error("The AWS Access Key Id you provided does not exist in our records")]
     InvalidAccessKeyId,
 
@@ -105,7 +108,7 @@ impl MelodiError {
             Self::BucketNotEmpty(_) => "BucketNotEmpty",
             Self::InvalidBucketName(_) => "InvalidBucketName",
             Self::InvalidKey(_) => "InvalidArgument",
-            Self::AccessDenied => "AccessDenied",
+            Self::AccessDenied | Self::ReplicaBucketLocked(_) => "AccessDenied",
             Self::InvalidAccessKeyId => "InvalidAccessKeyId",
             Self::SignatureDoesNotMatch => "SignatureDoesNotMatch",
             Self::RequestExpired => "AccessDenied",
@@ -144,6 +147,7 @@ impl MelodiError {
             | Self::MalformedPolicy(_)
             | Self::InvalidArgument(_) => StatusCode::BAD_REQUEST,
             Self::AccessDenied
+            | Self::ReplicaBucketLocked(_)
             | Self::InvalidAccessKeyId
             | Self::SignatureDoesNotMatch
             | Self::RequestExpired

@@ -10,6 +10,9 @@
     clusterInfo: { control_port: 9002, cluster_token: "" },
     clusterNodes: [],
     folderTree: null,
+    activeBucketLocked: false,
+    activeBucketConfig: null,
+    replPollTimer: null,
   };
 
   function nodePhysicalLimitBytes(n) {
@@ -114,6 +117,12 @@
     if (view === "users") loadUsers();
     if (view === "policies") loadPolicies();
     if (view === "cluster") loadCluster();
+    if (view === "replication") {
+      loadReplication();
+    } else if (state.replPollTimer) {
+      clearInterval(state.replPollTimer);
+      state.replPollTimer = null;
+    }
   }
 
   // Dashboard
@@ -161,19 +170,30 @@
               return `${formatBytes(b.total_size)} / ${formatBytes(b.quota_bytes)}<div class="mini-bar"><div class="mini-bar-fill ${cls}" style="width:${pct}%"></div></div>`;
             })()
           : formatBytes(b.total_size);
-        const replHtml = (b.replica_buckets || []).length
+        const isReplica = Boolean(b.replicated_from);
+        const hasReplicas = (b.replica_buckets || []).length > 0;
+        const replHtml = isReplica
+          ? `<span class="badge warn">🔒 Réplica de ${b.replicated_from}</span>`
+          : hasReplicas
           ? b.replica_buckets.map((r) => `<span class="badge ok">→ ${r.target_bucket}</span>`).join(" ")
           : `<span class="badge">Aucun</span>`;
+        const syncBtnHtml = hasReplicas
+          ? `<button class="btn btn-secondary btn-sm" data-sync-bucket="${b.name}" title="Synchroniser vers les réplicats">↻ Sync</button>`
+          : "";
+        const delBtnHtml = isReplica
+          ? `<button class="btn btn-ghost btn-sm" disabled title="Bucket verrouillé en mode Réplica (détachez-le depuis ${b.replicated_from})">🔒 Verrouillé</button>`
+          : `<button class="btn btn-danger btn-sm" data-del-bucket="${b.name}">Supprimer</button>`;
         tr.innerHTML = `
-          <td><button class="link-btn" data-open="${b.name}">${b.name}</button></td>
+          <td><button class="link-btn" data-open="${b.name}">${b.name}</button>${isReplica ? ` <span class="badge warn">🔒</span>` : ""}</td>
           <td>${b.object_count}</td>
           <td>${quotaHtml}</td>
           <td>${vBadge}</td>
           <td>${replHtml}</td>
           <td>${formatDate(b.created_at)}</td>
           <td class="right">
+            ${syncBtnHtml}
             <button class="btn btn-secondary btn-sm" data-open="${b.name}">Ouvrir</button>
-            <button class="btn btn-danger btn-sm" data-del-bucket="${b.name}">Supprimer</button>
+            ${delBtnHtml}
           </td>
         `;
         tbody.appendChild(tr);
@@ -193,7 +213,21 @@
     $("dropzone-path").textContent = `/${name}/${prefix}`;
     try {
       const cfg = await api(`/api/v1/buckets/${encodeURIComponent(name)}/config`);
+      state.activeBucketConfig = cfg;
+      state.activeBucketLocked = Boolean(cfg.replicated_from);
       $("active-bucket-versioning").textContent = cfg.versioning;
+      $("active-bucket-replica-badge").classList.toggle("hidden", !state.activeBucketLocked);
+      $("replica-lock-banner").classList.toggle("hidden", !state.activeBucketLocked);
+      if (state.activeBucketLocked) {
+        $("replica-lock-source").textContent = cfg.replicated_from;
+      }
+      $("upload-btn-label").classList.toggle("hidden", state.activeBucketLocked);
+      $("dropzone").classList.toggle("hidden", state.activeBucketLocked);
+      $("new-folder-btn").classList.toggle("hidden", state.activeBucketLocked);
+      $("sync-active-bucket-btn").classList.toggle(
+        "hidden",
+        !(cfg.replica_buckets && cfg.replica_buckets.length > 0)
+      );
       renderBreadcrumbs();
       await Promise.all([
         loadObjects(),
@@ -339,7 +373,7 @@
           <button class="btn btn-secondary btn-sm" data-download="${obj.key}">Télécharger</button>
           <button class="btn btn-ghost btn-sm" data-presign="${obj.key}">Lien</button>
           <button class="btn btn-ghost btn-sm" data-versions="${obj.key}">Versions</button>
-          <button class="btn btn-danger btn-sm" data-del-obj="${obj.key}">Supprimer</button>
+          ${state.activeBucketLocked ? "" : `<button class="btn btn-danger btn-sm" data-del-obj="${obj.key}">Supprimer</button>`}
         </td>
       `;
       tbody.appendChild(tr);
@@ -348,6 +382,10 @@
 
   function enqueueFiles(files) {
     if (!files || !files.length || !state.activeBucket) return;
+    if (state.activeBucketLocked) {
+      toast("Ce bucket est verrouillé en mode Réplica — écriture directe interdite", "error");
+      return;
+    }
     for (const file of files) {
       state.uploadQueue.push({
         id: state.nextQueueId++,
@@ -802,6 +840,134 @@
     }
   }
 
+  // Dedicated Replication Monitoring & Manual Sync View
+  function formatSyncSummaryToast(res) {
+    const enqueued = (res.enqueued_puts || 0) + (res.enqueued_deletes || 0);
+    if (enqueued === 0 && (res.skipped_pending || 0) === 0) {
+      return `Déjà synchronisé (${res.already_synced || 0} objet(s) à jour)`;
+    }
+    const parts = [];
+    if (res.enqueued_puts) parts.push(`${res.enqueued_puts} copie(s)`);
+    if (res.enqueued_deletes) parts.push(`${res.enqueued_deletes} suppression(s)`);
+    if (res.skipped_pending) parts.push(`${res.skipped_pending} déjà en file`);
+    return `Synchronisation lancée : ${parts.join(", ")}`;
+  }
+
+  async function triggerReplicationSync(sourceBucket = null, targetBucket = null) {
+    try {
+      const body = {};
+      if (sourceBucket) body.source_bucket = sourceBucket;
+      if (targetBucket) body.target_bucket = targetBucket;
+      const res = await api("/api/v1/cluster/replication/sync", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      toast(formatSyncSummaryToast(res));
+      if (!$("view-replication").classList.contains("hidden")) {
+        loadReplication();
+      } else if (!$("view-cluster").classList.contains("hidden")) {
+        loadCluster();
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function loadReplication() {
+    try {
+      const rRes = await api("/api/v1/cluster/replication");
+      $("repl-stat-pending").textContent = rRes.pending ?? 0;
+      $("repl-stat-progress").textContent = rRes.in_progress ?? 0;
+      $("repl-stat-completed").textContent = rRes.completed ?? 0;
+      $("repl-stat-failed").textContent = rRes.failed ?? 0;
+
+      const isActive = (rRes.pending || 0) > 0 || (rRes.in_progress || 0) > 0;
+      $("repl-live-indicator").classList.toggle("hidden", !isActive);
+      if (isActive && !state.replPollTimer) {
+        state.replPollTimer = setInterval(() => {
+          if (!$("view-replication").classList.contains("hidden")) {
+            loadReplication();
+          }
+        }, 2000);
+      } else if (!isActive && state.replPollTimer) {
+        clearInterval(state.replPollTimer);
+        state.replPollTimer = null;
+      }
+
+      const linksBody = $("repl-links-tbody");
+      linksBody.innerHTML = "";
+      const links = rRes.links || [];
+      if (!links.length) {
+        linksBody.innerHTML = `<tr><td colspan="7" class="muted">Aucun lien de réplication configuré. Ouvrez les paramètres d'un bucket pour lui associer un bucket réplica.</td></tr>`;
+      } else {
+        for (const l of links) {
+          const pct =
+            l.source_objects === 0
+              ? 100
+              : Math.min(100, Math.round((l.in_sync_objects / l.source_objects) * 100));
+          const barCls = l.status === "Error" ? "danger" : l.status === "OutOfSync" || l.status === "Syncing" ? "warn" : "";
+          const badgeMap = {
+            Synced: ["ok", "Synchronisé"],
+            Syncing: ["warn", "En cours..."],
+            OutOfSync: ["warn", "À synchroniser"],
+            Error: ["danger", "Erreur"],
+            Disabled: ["", "Désactivé"],
+          };
+          const [bCls, bLabel] = badgeMap[l.status] || ["", l.status];
+          const diffParts = [];
+          if (l.missing_objects > 0) diffParts.push(`${l.missing_objects} manquant(s)`);
+          if (l.extra_objects > 0) diffParts.push(`${l.extra_objects} en trop`);
+          if (l.failed_jobs > 0) diffParts.push(`${l.failed_jobs} échec(s)`);
+          const diffHtml = diffParts.length
+            ? `<span class="badge warn">${diffParts.join(" • ")}</span>`
+            : `<span class="muted">Aucun écart</span>`;
+
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td><code>${l.source_bucket}</code> &rarr; <code>${l.target_bucket}</code> <span class="badge warn">🔒</span></td>
+            <td>
+              ${l.in_sync_objects} / ${l.source_objects} objets (${pct}%)
+              <div class="mini-bar"><div class="mini-bar-fill ${barCls}" style="width:${pct}%"></div></div>
+            </td>
+            <td>${diffHtml}</td>
+            <td>${l.replicate_deletes ? `<span class="badge ok">Oui</span>` : `<span class="badge">Non</span>`}</td>
+            <td><span class="badge ${bCls}">${bLabel}</span></td>
+            <td>${formatDate(l.last_sync_at)}</td>
+            <td class="right">
+              <button class="btn btn-primary btn-sm" data-sync-source="${l.source_bucket}" data-sync-target="${l.target_bucket}">↻ Synchroniser</button>
+            </td>
+          `;
+          linksBody.appendChild(tr);
+        }
+      }
+
+      const jobsBody = $("repl-full-jobs-tbody");
+      jobsBody.innerHTML = "";
+      const jobs = rRes.recent_jobs || [];
+      if (!jobs.length) {
+        jobsBody.innerHTML = `<tr><td colspan="7" class="muted">Aucune tâche de synchronisation enregistrée.</td></tr>`;
+      } else {
+        for (const j of jobs) {
+          const cls = j.status === "Completed" ? "ok" : j.status === "Failed" ? "danger" : "warn";
+          const opBadge = j.op === "Delete" ? `<span class="badge danger">Delete</span>` : `<span class="badge ok">Put</span>`;
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td>${formatDate(j.created_at)}</td>
+            <td><code>${j.source_bucket} &rarr; ${j.target_bucket}</code></td>
+            <td>${opBadge}</td>
+            <td><code>${j.key}</code></td>
+            <td>${j.attempts}</td>
+            <td><span class="badge ${cls}">${j.status}</span></td>
+            <td class="muted">${j.last_error || "-"}</td>
+          `;
+          jobsBody.appendChild(tr);
+        }
+      }
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  }
+
   // IAM Users & Policies
   async function loadUsers() {
     try {
@@ -951,7 +1117,11 @@
   $("buckets-tbody").addEventListener("click", async (e) => {
     const open = e.target.dataset.open;
     const del = e.target.dataset.delBucket;
+    const syncBucket = e.target.dataset.syncBucket;
     if (open) openBucket(open);
+    if (syncBucket) {
+      await triggerReplicationSync(syncBucket, null);
+    }
     if (del && confirm(`Supprimer le bucket "${del}" ?`)) {
       try {
         await api(`/api/v1/buckets/${encodeURIComponent(del)}`, { method: "DELETE" });
@@ -986,14 +1156,31 @@
       : `<span class="muted">Aucun agent enregistré</span>`;
     updateBucketMaxHint("settings-target-nodes", "settings-bucket-max-hint", "settings-bucket-quota-mb");
 
+    const isLockedReplica = Boolean(cfg.replicated_from);
+    $("settings-replica-lock-notice").classList.toggle("hidden", !isLockedReplica);
+    $("settings-replica-section").classList.toggle("hidden", isLockedReplica);
+    $("save-and-sync-distribution-btn").classList.toggle("hidden", isLockedReplica);
+    if (isLockedReplica) {
+      $("settings-replica-lock-source").textContent = cfg.replicated_from;
+    }
+
     const existingReplicas = new Set((cfg.replica_buckets || []).map((r) => r.target_bucket));
     const otherBuckets = (bRes.buckets || []).filter((b) => b.name !== state.activeBucket);
     $("settings-replica-buckets").innerHTML = otherBuckets.length
       ? otherBuckets
-          .map(
-            (b) =>
-              `<label class="checkbox-field"><input type="checkbox" value="${b.name}" ${existingReplicas.has(b.name) ? "checked" : ""} /><span>${b.name}</span></label>`
-          )
+          .map((b) => {
+            const lockedByOther = b.replicated_from && b.replicated_from !== state.activeBucket;
+            const hasOwnReplicas = (b.replica_buckets || []).length > 0;
+            const disabled = lockedByOther || hasOwnReplicas;
+            const note = lockedByOther
+              ? ` (déjà réplica de ${b.replicated_from})`
+              : hasOwnReplicas
+              ? ` (bucket source actif)`
+              : existingReplicas.has(b.name)
+              ? ` (🔒 verrouillé en réplica)`
+              : "";
+            return `<label class="checkbox-field ${disabled ? "disabled" : ""}"><input type="checkbox" value="${b.name}" ${existingReplicas.has(b.name) ? "checked" : ""} ${disabled ? "disabled" : ""} /><span>${b.name}${note}</span></label>`;
+          })
           .join("")
       : `<span class="muted">Créez un autre bucket pour l'associer en réplicat</span>`;
 
@@ -1004,7 +1191,7 @@
     updateBucketMaxHint("settings-target-nodes", "settings-bucket-max-hint", "settings-bucket-quota-mb");
   });
 
-  $("save-distribution-btn").addEventListener("click", async () => {
+  async function saveBucketDistribution(triggerSyncAfter = false) {
     try {
       const mbVal = $("settings-bucket-quota-mb").value.trim();
       const quota_bytes = mbVal ? Number(mbVal) * 1024 * 1024 : null;
@@ -1015,19 +1202,57 @@
         toast("Un bucket doit être relié à au moins 1 serveur", "error");
         return;
       }
-      const replica_buckets = Array.from(
-        $("settings-replica-buckets").querySelectorAll("input:checked")
-      ).map((el) => ({ target_bucket: el.value, enabled: true, replicate_deletes: true }));
+      const payload = { quota_bytes, target_nodes };
+      if (!state.activeBucketLocked) {
+        payload.replica_buckets = Array.from(
+          $("settings-replica-buckets").querySelectorAll("input:checked")
+        ).map((el) => ({ target_bucket: el.value, enabled: true, replicate_deletes: true }));
+      }
 
-      await api(`/api/v1/buckets/${encodeURIComponent(state.activeBucket)}/distribution`, {
+      const updated = await api(`/api/v1/buckets/${encodeURIComponent(state.activeBucket)}/distribution`, {
         method: "PUT",
-        body: JSON.stringify({ quota_bytes, target_nodes, replica_buckets }),
+        body: JSON.stringify(payload),
       });
+      state.activeBucketConfig = updated;
+      $("sync-active-bucket-btn").classList.toggle(
+        "hidden",
+        !(updated.replica_buckets && updated.replica_buckets.length > 0)
+      );
       toast("Quota, sharding et réplication enregistrés");
+      if (triggerSyncAfter && updated.replica_buckets && updated.replica_buckets.length > 0) {
+        await triggerReplicationSync(state.activeBucket, null);
+      }
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  $("save-distribution-btn").addEventListener("click", () => saveBucketDistribution(false));
+  $("save-and-sync-distribution-btn").addEventListener("click", () => saveBucketDistribution(true));
+  $("sync-active-bucket-btn").addEventListener("click", () => triggerReplicationSync(state.activeBucket, null));
+
+  $("refresh-replication").addEventListener("click", loadReplication);
+  $("sync-all-replication-btn").addEventListener("click", () => triggerReplicationSync(null, null));
+  $("retry-replication-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/v1/cluster/replication/retry", { method: "POST" });
+      toast(
+        res.retried > 0
+          ? `${res.retried} tâche(s) en échec relancée(s)`
+          : "Aucune tâche en échec à relancer"
+      );
+      loadReplication();
     } catch (err) {
       toast(err.message, "error");
     }
   });
+  $("repl-links-tbody").addEventListener("click", (e) => {
+    const src = e.target.dataset.syncSource;
+    const dst = e.target.dataset.syncTarget;
+    if (src) triggerReplicationSync(src, dst || null);
+  });
+  $("cluster-sync-all-btn").addEventListener("click", () => triggerReplicationSync(null, null));
+  $("cluster-open-repl-view").addEventListener("click", () => switchView("replication"));
 
   $("refresh-cluster").addEventListener("click", loadCluster);
   $("open-create-infra-key").addEventListener("click", () => $("modal-create-infra-key").showModal());

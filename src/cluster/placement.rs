@@ -81,6 +81,18 @@ impl PlacementIndex {
             .cloned()
     }
 
+    /// Returns all active (non-delete-marker) placement entries in a bucket.
+    pub async fn bucket_entries(&self, bucket: &str) -> BTreeMap<String, PlacementEntry> {
+        let guard = self.buckets.read().await;
+        let Some(map) = guard.get(bucket) else {
+            return BTreeMap::new();
+        };
+        map.iter()
+            .filter(|(_, e)| !e.is_delete_marker)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub async fn record_put(&self, bucket: &str, key: &str, entry: PlacementEntry) -> Result<()> {
         let mut guard = self.buckets.write().await;
         let map = guard.entry(bucket.to_string()).or_default();

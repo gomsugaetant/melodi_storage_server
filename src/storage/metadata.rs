@@ -50,6 +50,9 @@ pub struct BucketConfig {
     /// Replica buckets associated with this bucket for async replication
     #[serde(default)]
     pub replica_buckets: Vec<ReplicationRule>,
+    /// If set, this bucket is locked as a dedicated replication target for the named source bucket
+    #[serde(default)]
+    pub replicated_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +174,8 @@ pub struct BucketSummary {
     pub target_nodes: Vec<String>,
     #[serde(default)]
     pub replica_buckets: Vec<ReplicationRule>,
+    #[serde(default)]
+    pub replicated_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

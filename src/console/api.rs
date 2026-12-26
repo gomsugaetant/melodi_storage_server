@@ -884,8 +884,67 @@ pub async fn replication_status(
     session: ConsoleSession,
 ) -> ApiResult<Json<Value>> {
     require_admin(&session)?;
-    let stats = state.replication.stats().await;
+    let stats = state
+        .replication
+        .detailed_stats(&state.meta_storage, &state.placement)
+        .await;
     Ok(Json(json!(stats)))
+}
+
+#[derive(Deserialize, Default)]
+pub struct TriggerReplicationSyncReq {
+    pub source_bucket: Option<String>,
+    pub target_bucket: Option<String>,
+}
+
+pub async fn trigger_replication_sync(
+    State(state): State<AppState>,
+    session: ConsoleSession,
+    body: Option<Json<TriggerReplicationSyncReq>>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&session)?;
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let result = match req.source_bucket {
+        Some(ref src) if !src.trim().is_empty() => state
+            .replication
+            .sync_bucket(
+                &state.meta_storage,
+                &state.placement,
+                src.trim(),
+                req.target_bucket.as_deref().filter(|s| !s.is_empty()),
+            )
+            .await
+            .map_err(api_err)?,
+        _ => state
+            .replication
+            .sync_all(&state.meta_storage, &state.placement)
+            .await
+            .map_err(api_err)?,
+    };
+    Ok(Json(json!(result)))
+}
+
+pub async fn trigger_bucket_replication_sync(
+    State(state): State<AppState>,
+    session: ConsoleSession,
+    Path(bucket): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&session)?;
+    let result = state
+        .replication
+        .sync_bucket(&state.meta_storage, &state.placement, &bucket, None)
+        .await
+        .map_err(api_err)?;
+    Ok(Json(json!(result)))
+}
+
+pub async fn retry_replication_failed(
+    State(state): State<AppState>,
+    session: ConsoleSession,
+) -> ApiResult<Json<Value>> {
+    require_admin(&session)?;
+    let retried = state.replication.retry_failed().await.map_err(api_err)?;
+    Ok(Json(json!({ "retried": retried })))
 }
 
 pub async fn list_ota_releases(

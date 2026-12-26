@@ -362,3 +362,172 @@ async fn test_infra_api_key_auto_enrollment_and_approval() {
     let approved_node = state.registry.get_node(&pending_node_id).await.unwrap();
     assert_eq!(approved_node.status, NodeStatus::Online);
 }
+
+#[tokio::test]
+async fn test_replica_bucket_lock_and_manual_sync() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ServerConfig::for_testing(tmp.path().join("central-lock"));
+    let state = init_app_state(cfg.clone()).await.unwrap();
+
+    let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_addr = control_listener.local_addr().unwrap();
+    let control_app = build_control_router(state.clone());
+    tokio::spawn(async move {
+        axum::serve(control_listener, control_app).await.unwrap();
+    });
+
+    start_agent_background(AgentConfig {
+        node_id: "lock-agent-1".into(),
+        central_url: format!("http://{control_addr}"),
+        api_key: None,
+        cluster_token: cfg.cluster_token.clone(),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        advertise_url: None,
+        data_dir: tmp.path().join("lock-agent-1"),
+    })
+    .await
+    .unwrap();
+
+    state.storage.create_bucket("src-bucket").await.unwrap();
+    state.storage.create_bucket("dst-replica").await.unwrap();
+    state.storage.create_bucket("other-src").await.unwrap();
+
+    // 1. Upload an object BEFORE linking replication
+    state
+        .storage
+        .put_object_bytes(
+            "src-bucket",
+            "preexisting.txt",
+            "text/plain".into(),
+            BTreeMap::new(),
+            Bytes::from("hello before link"),
+        )
+        .await
+        .unwrap();
+
+    // 2. Link dst-replica to src-bucket -> dst-replica becomes locked
+    state
+        .storage
+        .update_bucket_distribution(
+            "src-bucket",
+            None,
+            None,
+            Some(vec![ReplicationRule {
+                target_bucket: "dst-replica".into(),
+                enabled: true,
+                replicate_deletes: true,
+            }]),
+        )
+        .await
+        .unwrap();
+
+    let dst_cfg = state.storage.head_bucket("dst-replica").await.unwrap();
+    assert_eq!(dst_cfg.replicated_from.as_deref(), Some("src-bucket"));
+
+    // 3. Direct writes/deletes/multipart/delete_bucket on dst-replica must be rejected
+    let put_err = state
+        .storage
+        .put_object_bytes(
+            "dst-replica",
+            "illegal.txt",
+            "text/plain".into(),
+            BTreeMap::new(),
+            Bytes::from("nope"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(put_err, melodi_storage_server::error::MelodiError::ReplicaBucketLocked(_)));
+
+    let del_err = state
+        .storage
+        .delete_object("dst-replica", "preexisting.txt", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(del_err, melodi_storage_server::error::MelodiError::ReplicaBucketLocked(_)));
+
+    let mp_err = state
+        .storage
+        .create_multipart_upload("dst-replica", "mp.bin", "application/octet-stream".into(), BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(mp_err, melodi_storage_server::error::MelodiError::ReplicaBucketLocked(_)));
+
+    let del_bucket_err = state.storage.delete_bucket("dst-replica").await.unwrap_err();
+    assert!(matches!(del_bucket_err, melodi_storage_server::error::MelodiError::ReplicaBucketLocked(_)));
+
+    // 4. Another bucket cannot steal dst-replica as its replica
+    let steal_err = state
+        .storage
+        .update_bucket_distribution(
+            "other-src",
+            None,
+            None,
+            Some(vec![ReplicationRule {
+                target_bucket: "dst-replica".into(),
+                enabled: true,
+                replicate_deletes: true,
+            }]),
+        )
+        .await;
+    assert!(steal_err.is_err());
+
+    // 5. Before manual sync, detailed_stats shows 1 missing object (OutOfSync)
+    let before = state
+        .replication
+        .detailed_stats(&state.meta_storage, &state.placement)
+        .await;
+    assert_eq!(before.links.len(), 1);
+    assert_eq!(before.links[0].missing_objects, 1);
+    assert_eq!(before.links[0].status, "OutOfSync");
+
+    // 6. Trigger manual sync -> preexisting.txt gets replicated to locked dst-replica
+    let sync_res = state
+        .replication
+        .sync_bucket(&state.meta_storage, &state.placement, "src-bucket", None)
+        .await
+        .unwrap();
+    assert_eq!(sync_res.enqueued_puts, 1);
+
+    let mut synced = false;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if state
+            .storage
+            .head_object_headers("dst-replica", "preexisting.txt", None)
+            .await
+            .is_ok()
+        {
+            synced = true;
+            break;
+        }
+    }
+    assert!(synced, "preexisting.txt should be replicated via manual sync");
+
+    let after = state
+        .replication
+        .detailed_stats(&state.meta_storage, &state.placement)
+        .await;
+    assert_eq!(after.links[0].in_sync_objects, 1);
+    assert_eq!(after.links[0].missing_objects, 0);
+    assert_eq!(after.links[0].status, "Synced");
+
+    // 7. Detaching dst-replica unlocks it for direct writes again
+    state
+        .storage
+        .update_bucket_distribution("src-bucket", None, None, Some(vec![]))
+        .await
+        .unwrap();
+    let unlocked_cfg = state.storage.head_bucket("dst-replica").await.unwrap();
+    assert_eq!(unlocked_cfg.replicated_from, None);
+    state
+        .storage
+        .put_object_bytes(
+            "dst-replica",
+            "now-allowed.txt",
+            "text/plain".into(),
+            BTreeMap::new(),
+            Bytes::from("unlocked!"),
+        )
+        .await
+        .unwrap();
+}

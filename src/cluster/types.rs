@@ -148,12 +148,42 @@ pub struct ReplicationJob {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicationLinkStatus {
+    pub source_bucket: String,
+    pub target_bucket: String,
+    pub enabled: bool,
+    pub replicate_deletes: bool,
+    pub source_objects: usize,
+    pub target_objects: usize,
+    pub in_sync_objects: usize,
+    pub missing_objects: usize,
+    pub extra_objects: usize,
+    pub pending_jobs: usize,
+    pub in_progress_jobs: usize,
+    pub failed_jobs: usize,
+    pub completed_jobs: usize,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReplicationSyncResult {
+    pub enqueued_puts: usize,
+    pub enqueued_deletes: usize,
+    pub already_synced: usize,
+    pub skipped_pending: usize,
+    pub rules_checked: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplicationStats {
     pub pending: usize,
     pub in_progress: usize,
     pub completed: u64,
     pub failed: usize,
     pub recent_jobs: Vec<ReplicationJob>,
+    #[serde(default)]
+    pub links: Vec<ReplicationLinkStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
